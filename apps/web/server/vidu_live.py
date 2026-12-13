@@ -22,13 +22,11 @@ from pathlib import Path
 
 import av
 import numpy as np
-import onnxruntime
 from aiohttp import web
 from aiortc import AudioStreamTrack, RTCConfiguration, RTCPeerConnection, RTCSessionDescription, VideoStreamTrack
 from aiortc.mediastreams import MediaStreamError
 from yarl import URL
 
-import vidu_live_asr as asr_engine
 import vidu_live_portrait as portraits
 import vidu_live_tts as tts
 from vidu_live_llm import DialogueConfig, DialogueError
@@ -885,14 +883,12 @@ class Service:
     def __init__(self, config):
         self.config = config
         self.worker = NativeWorker(config)
-        self.asr = None
         self.intro = {}
         self.tts = None
         self.voice = None
         self.quick_replies = {}
         self.acknowledgements = {}
         self.idle = []
-        self.vad = None
         self.session = None
         self.turn_lock = asyncio.Lock()
         self.dialogue_tests = asyncio.Semaphore(2)
@@ -957,16 +953,6 @@ class Service:
             return None
         return frames, onset[0]
 
-    def load_vad(self):
-        path = self.config.vad
-        if not path.is_file():
-            LOG.warning("%s not found; using the energy threshold for speech detection", path)
-            return None
-        options = onnxruntime.SessionOptions()
-        options.inter_op_num_threads = options.intra_op_num_threads = 1
-        options.log_severity_level = 3
-        return onnxruntime.InferenceSession(str(path), sess_options=options, providers=["CPUExecutionProvider"])
-
     def fit_portrait(self, data=None):
         """Fit the current source portrait to the chosen size, writing the worker's input image.
 
@@ -986,7 +972,6 @@ class Service:
             self.avatar_size = await asyncio.to_thread(self.fit_portrait)
             scale = portraits.SIZES[self.size_key]["scale"]
             await self.worker.start(self.portrait, *self.avatar_size, scale)
-            self.vad = await asyncio.to_thread(self.load_vad)
             self.phase = "generating_idle"
             clips = []
             for seed in IDLE_SEEDS:
@@ -998,9 +983,6 @@ class Service:
                 self.tts = await asyncio.to_thread(tts.MossTts, self.config.moss)
                 await asyncio.to_thread(self.load_custom_voices)
                 self.voice = self.voice if self.voice in self.tts.offered else self.tts.default_voice
-            if self.asr is None:
-                self.asr = await asyncio.to_thread(asr_engine.SenseVoiceAsr, self.config.asr)
-                LOG.info("SenseVoice ASR ready from %s", self.config.asr)
             for language in self.config.language:
                 if self.pregen_stopping:
                     return
@@ -1022,8 +1004,6 @@ class Service:
     async def rewarm_voice(self):
         """Regenerate only the voice-dependent intros (and background replies) without restarting the worker."""
         try:
-            if self.asr is None:
-                self.asr = await asyncio.to_thread(asr_engine.SenseVoiceAsr, self.config.asr)
             for language in self.config.language:
                 if self.pregen_stopping:
                     return
@@ -1457,6 +1437,7 @@ class Service:
 
     async def stream(self, request):
         self.check_origin(request)
+        raise web.HTTPGone(text="Microphone input is disabled; use the text session API")
         sample_rate = request.query.get("rate", "")
         if not re.fullmatch(r"[0-9]{5}", sample_rate) or not 16000 <= int(sample_rate) <= 96000:
             raise web.HTTPBadRequest(text="Expected a supported microphone sample rate")
@@ -1521,6 +1502,7 @@ class Service:
 
     async def offer(self, request):
         self.check_origin(request)
+        raise web.HTTPGone(text="Microphone input is disabled; use the text session API")
         if self.phase != "ready":
             raise web.HTTPServiceUnavailable(text="Avatar is warming up")
         payload = await request.json()
@@ -1584,7 +1566,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for argument in ("engine", "models", "image", "work"):
         parser.add_argument(f"--{argument}", type=lambda value: Path(value).resolve(), required=True)
-    for argument in ("moss", "asr", "vad"):
+    for argument in ("moss",):
         parser.add_argument(f"--{argument}", type=lambda value: Path(value).resolve(), default=None)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8894)
@@ -1602,10 +1584,6 @@ def main():
     config = parser.parse_args()
     if config.moss is None:
         config.moss = config.models / "tts" / "moss-tts-nano-onnx"
-    if config.asr is None:
-        config.asr = config.models / "asr" / "sensevoice-small-int8"
-    if config.vad is None:
-        config.vad = config.models / "vad" / "silero_vad.onnx"
     config.work.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     profile = detect_gpu_profile(config.engine)
