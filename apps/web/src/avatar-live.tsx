@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { ChevronRight, Gauge, Mic, MicOff, MessageSquare, Plus, Square, Trash2, Upload, UserRound, X } from 'lucide-react';
 import { LogoMark } from './design/LogoMark';
-import { openProxyStream, type DialogueConfig } from './avatar-live-proxy';
+import type { DialogueConfig } from './avatar-live-proxy';
 import './styles/avatar-live.css';
 
 const endpoint = '/api/avatar-live';
@@ -29,7 +29,7 @@ type Event = {
   cached?: boolean; first_window_ms?: number; buffered_frames?: number; total_frames?: number; underrun_frames?: number;
   react_wait_ms?: number;
 };
-type Connection = { microphone: MediaStream; proxy: boolean; close: () => void };
+type Connection = { close: () => void };
 type ReplyTiming = {
   turn: number; speechEndedAt: number; endpointMs: number; replyMediaTime?: number;
   queuedMs?: number; scheduledMs?: number;
@@ -94,8 +94,11 @@ const copy = {
     modelLabel: '对话模型',
     noModel: '不使用模型（内置回复）',
     configModels: '配置模型',
-    startDialog: '开始对话',
+    startDialog: '开始文字对话',
     connectingBtn: '正在连接',
+    messagePlaceholder: '输入消息，按 Enter 发送…',
+    sendMessage: '发送',
+    sendingMessage: '发送中…',
     unmute: '打开麦克风',
     mute: '静音',
     stop: '结束',
@@ -207,8 +210,11 @@ const copy = {
     modelLabel: 'LLM Model',
     noModel: 'No model (built-in replies)',
     configModels: 'Models',
-    startDialog: 'Start Dialogue',
+    startDialog: 'Start Text Chat',
     connectingBtn: 'Connecting',
+    messagePlaceholder: 'Type a message and press Enter…',
+    sendMessage: 'Send',
+    sendingMessage: 'Sending…',
     unmute: 'Unmute',
     mute: 'Mute',
     stop: 'Stop',
@@ -303,7 +309,6 @@ function waitForIce(peer: RTCPeerConnection) {
 
 function dispose(connection: Connection) {
   connection.close();
-  for (const track of connection.microphone.getTracks()) track.stop();
 }
 
 function seconds(milliseconds?: number | null) {
@@ -317,6 +322,8 @@ function AvatarLive() {
   const clock = useRef<{ offset: number; rtt: number } | null>(null);
   const picker = useRef<HTMLInputElement>(null);
   const adopted = useRef(false);
+  const streamUrl = useRef<string | null>(null);
+  const messageInput = useRef<HTMLInputElement>(null);
 
   const [uiLang, setUiLang] = useState<Language>(loadUiLang);
   const t = copy[uiLang];
@@ -347,6 +354,8 @@ function AvatarLive() {
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ text: string; failed: boolean } | null>(null);
   const [dialogueWarning, setDialogueWarning] = useState('');
+  const [messageDraft, setMessageDraft] = useState('');
+  const [sendingMessage, setSendingMessage] = useState(false);
 
   // Portrait draft
   const [file, setFile] = useState<File | null>(null);
@@ -485,10 +494,19 @@ function AvatarLive() {
     const current = connection.current;
     connection.current = null;
     if (current) dispose(current);
-    if (player.current) player.current.srcObject = null;
+    (window as Window & { __locavatarSessionId?: string }).__locavatarSessionId = undefined;
+    if (player.current) {
+      player.current.pause();
+      player.current.removeAttribute('src');
+      player.current.srcObject = null;
+      player.current.load();
+    }
+    if (streamUrl.current) { URL.revokeObjectURL(streamUrl.current); streamUrl.current = null; }
     setConnected(false);
     setMicReceiving(false);
     setConnecting(false);
+    setSendingMessage(false);
+    setMessageDraft('');
     setStage('');
     activeTurn.current = undefined;
     resetTiming();
@@ -801,83 +819,74 @@ function AvatarLive() {
   }
 
   async function connect() {
-    setError('');
-    setDialogueWarning('');
-    setConnecting(true);
-    setStage('connecting');
-    setMuted(false);
-    setTranscript('');
-    setReply('');
-    setEarly(false);
-    setGeneratedEarly(false);
-    resetTiming();
-    const llm: DialogueConfig | null = activeModel
-      ? { endpoint: activeModel.endpoint, model: activeModel.model, api_key: activeModel.api_key }
-      : null;
-    let audio: AudioContext | undefined;
+    setError(''); setDialogueWarning(''); setConnecting(true); setStage('connecting');
+    setTranscript(''); setReply(''); setEarly(false); setGeneratedEarly(false); resetTiming();
+    const llm: DialogueConfig | null = activeModel ? { endpoint: activeModel.endpoint, model: activeModel.model, api_key: activeModel.api_key } : null;
+    let sessionId: string | null = null; let socket: WebSocket | null = null; let playbackUrl: string | null = null;
     try {
-      if (!navigator.mediaDevices?.getUserMedia) throw new Error(t.needHttps);
-      if (status?.proxy_origins?.includes(location.origin)) {
-        audio = new AudioContext();
-        void audio.resume().catch(() => {});
-      }
-      const microphone = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true }, video: false });
-      const current: Connection = { microphone, proxy: Boolean(audio && player.current), close: () => {} };
+      const created = await fetch(endpoint + '/session', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ language, llm }), signal: AbortSignal.timeout(15000) });
+      if (!created.ok) throw new Error(await created.text());
+      const session: { session_id: string; stream_url: string } = await created.json();
+      sessionId = session.session_id;
+      (window as Window & { __locavatarSessionId?: string }).__locavatarSessionId = sessionId;
+      const mime = 'video/mp4; codecs="avc1.42C01E, mp4a.40.2"';
+      if (!window.MediaSource || !MediaSource.isTypeSupported(mime)) throw new Error('当前浏览器不支持数字人音视频流，请使用最新版 Chrome 或 Edge。');
+      const source = new MediaSource(); playbackUrl = URL.createObjectURL(source); streamUrl.current = playbackUrl;
+      if (player.current) { player.current.srcObject = null; player.current.src = playbackUrl; player.current.autoplay = true; }
+      const address = new URL(session.stream_url, location.href); address.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      socket = new WebSocket(address); socket.binaryType = 'arraybuffer';
+      let buffer: SourceBuffer | null = null; const pending: ArrayBuffer[] = []; let intentionalClose = false; let failed = false;
+      const current: Connection = { close: () => {
+        intentionalClose = true;
+        if (socket && socket.readyState < WebSocket.CLOSING) socket.close(1000, 'client stop');
+        if (sessionId) void fetch(endpoint + '/session/' + sessionId + '/close', { method: 'POST', keepalive: true }).catch(() => {});
+        if (playbackUrl) { URL.revokeObjectURL(playbackUrl); if (streamUrl.current === playbackUrl) streamUrl.current = null; }
+      }};
       connection.current = current;
-      if (audio && player.current) {
-        const context = audio;
-        current.close = () => { void context.close(); };
-        const closeStream = await openProxyStream({
-          endpoint, language, dialogue: llm, audio: context, microphone, player: player.current,
-          onMessage: message => { if (connection.current === current) onEvent(JSON.parse(message)); },
-          onConnected: () => { setConnected(true); setConnecting(false); },
-          onError: message => { stop(); setError(message); },
-        });
-        if (connection.current !== current) closeStream?.();
-        else current.close = () => { closeStream?.(); void context.close(); };
-        return;
-      }
-      const peer = new RTCPeerConnection({ iceServers: [] });
-      const channel = peer.createDataChannel('avatar');
-      current.close = () => {
-        if (channel.readyState === 'open') channel.send('close');
-        peer.close();
+      const fail = (message: string) => { if (failed || intentionalClose) return; failed = true; stop(); setError(message); };
+      const drain = () => {
+        if (!buffer || buffer.updating || !pending.length || source.readyState !== 'open') return;
+        try { buffer.appendBuffer(pending.shift()!); } catch { fail('数字人视频缓冲失败，请重新开始对话。'); }
       };
-      const incoming = new MediaStream();
-      peer.ontrack = (event) => {
-        incoming.addTrack(event.track);
-        if (player.current) {
-          player.current.srcObject = incoming;
-          void player.current.play().catch(() => {});
-        }
-      };
-      peer.onconnectionstatechange = () => {
+      source.addEventListener('sourceopen', () => {
+        if (intentionalClose) return;
+        try { buffer = source.addSourceBuffer(mime); buffer.mode = 'segments'; buffer.addEventListener('updateend', drain);
+          buffer.addEventListener('error', () => fail('数字人音视频解码失败。')); drain();
+        } catch { fail('无法初始化数字人播放器，请使用最新版 Chrome 或 Edge。'); }
+      }, { once: true });
+      socket.onopen = () => { if (connection.current !== current) return; setConnected(true); setConnecting(false); setStage('idle');
+        window.setTimeout(() => messageInput.current?.focus(), 0); };
+      socket.onmessage = ({ data }) => {
         if (connection.current !== current) return;
-        if (peer.connectionState === 'connected') { setConnected(true); setConnecting(false); }
-        if (['failed', 'closed'].includes(peer.connectionState)) {
-          stop();
-          setError(t.webrtcClosed);
-        }
+        if (typeof data === 'string') { try { onEvent(JSON.parse(data)); } catch { /* ignore malformed event */ } return; }
+        if (pending.length >= 48) { fail('视频数据接收过快，浏览器缓冲已满。'); return; }
+        pending.push(data as ArrayBuffer); drain(); if (player.current?.paused) void player.current.play().catch(() => {});
       };
-      channel.onmessage = (message) => { if (connection.current === current) onEvent(JSON.parse(message.data)); };
-      for (const track of microphone.getAudioTracks()) peer.addTrack(track, microphone);
-      peer.addTransceiver('video', { direction: 'recvonly' });
-      await peer.setLocalDescription(await peer.createOffer());
-      await waitForIce(peer);
-      const response = await fetch(`${endpoint}/offer`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sdp: peer.localDescription?.sdp, type: peer.localDescription?.type, language, llm }),
-        signal: AbortSignal.timeout(15000),
-      });
-      if (!response.ok) throw new Error(await response.text());
-      await peer.setRemoteDescription(await response.json());
+      socket.onerror = () => fail('无法连接数字人视频流。');
+      socket.onclose = () => { if (!intentionalClose && connection.current === current) fail('数字人视频流已断开。'); };
     } catch (failure) {
-      if (!connection.current && audio && audio.state !== 'closed') void audio.close();
-      stop();
-      setError(failure instanceof Error ? failure.message : t.connectFailed);
+      if (socket && socket.readyState < WebSocket.CLOSING) socket.close();
+      if (sessionId) void fetch(endpoint + '/session/' + sessionId + '/close', { method: 'POST', keepalive: true }).catch(() => {});
+      if (playbackUrl) URL.revokeObjectURL(playbackUrl); if (streamUrl.current === playbackUrl) streamUrl.current = null;
+      stop(); setError(failure instanceof Error ? failure.message : t.connectFailed);
     }
   }
 
+  async function sendTextMessage() {
+    const text = messageDraft.trim();
+    const sessionId = (window as Window & { __locavatarSessionId?: string }).__locavatarSessionId;
+    if (!text || !connected || !connection.current || !sessionId || sendingMessage) return;
+    setSendingMessage(true); setError('');
+    try {
+      const response = await fetch(endpoint + '/session/' + sessionId + '/message', { method: 'POST',
+        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text }) });
+      if (!response.ok) throw new Error(await response.text());
+      setTranscript(text); setMessageDraft('');
+      if (player.current?.paused) void player.current.play().catch(() => {});
+    } catch (failure) { setError(failure instanceof Error ? failure.message : '消息发送失败'); }
+    finally { setSendingMessage(false); messageInput.current?.focus(); }
+  }
   const visualStage = (stage === 'endpoint' || stage === 'reacting') && playout !== 'waiting' ? 'speaking' : stage;
   const phase = visualStage || status?.phase || '';
   const label = t.stages[phase] || t.waitingService;
@@ -999,21 +1008,25 @@ function AvatarLive() {
           </label>
 
           <div className="row" style={{ marginTop: 8 }}>
-            {connected ? <>
-              <button className="btn btn-primary" onClick={() => {
-                for (const track of connection.current?.microphone.getAudioTracks() || []) track.enabled = muted;
-                setMuted(!muted);
-              }}>{muted ? <MicOff size={15} /> : <Mic size={15} />}{muted ? t.unmute : t.mute}</button>
-              <button className="btn btn-quiet" onClick={stop}><Square size={13} />{t.stop}</button>
-            </> : <button className="btn btn-primary btn-wide" onClick={() => void connect()} disabled={!canConnect}>
-              <Mic size={15} />{connecting ? t.connectingBtn : t.startDialog}
-            </button>}
+            {connected ? <button className="btn btn-quiet" onClick={stop}><Square size={13} />{t.stop}</button> :
+              <button className="btn btn-primary btn-wide" onClick={() => void connect()} disabled={!canConnect}>
+                <MessageSquare size={15} />{connecting ? t.connectingBtn : t.startDialog}
+              </button>}
           </div>
           {(error || status?.error) && <p className="live-note error" role="alert">{error || status?.error}</p>}
           {dialogueWarning && <p className="live-note error" role="status">{dialogueWarning}</p>}
           <div className="live-dialog" aria-live="polite" style={{ marginTop: 8 }}>
-            <div><span>{t.you}</span><p className={transcript ? undefined : 'placeholder'}>{transcript || (stage === 'unrecognized' ? t.stages.unrecognized : micLabel)}</p></div>
+            <div><span>{t.you}</span><p className={transcript ? undefined : 'placeholder'}>{transcript || (connected ? '输入文字开始聊天' : '开始文字对话后即可发送消息')}</p></div>
             <div><span>{t.avatarName}</span><p className={reply ? undefined : 'placeholder'}>{reply || replyLabel}</p></div>
+          </div>
+          <div className="row" style={{ marginTop: 10, gap: 8 }}>
+            <input ref={messageInput} type="text" value={messageDraft} maxLength={2000}
+              disabled={!connected || sendingMessage} placeholder={t.messagePlaceholder}
+              onChange={event => setMessageDraft(event.target.value)}
+              onKeyDown={event => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); void sendTextMessage(); } }}
+              style={{ flex: 1, minWidth: 0 }} />
+            <button className="btn btn-primary" disabled={!connected || !messageDraft.trim() || sendingMessage}
+              onClick={() => void sendTextMessage()}>{sendingMessage ? t.sendingMessage : t.sendMessage}</button>
           </div>
         </section>
       </div>
