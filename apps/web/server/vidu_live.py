@@ -22,13 +22,11 @@ from pathlib import Path
 
 import av
 import numpy as np
-import onnxruntime
 from aiohttp import web
 from aiortc import AudioStreamTrack, RTCConfiguration, RTCPeerConnection, RTCSessionDescription, VideoStreamTrack
 from aiortc.mediastreams import MediaStreamError
 from yarl import URL
 
-import vidu_live_asr as asr_engine
 import vidu_live_portrait as portraits
 import vidu_live_tts as tts
 from vidu_live_llm import DialogueConfig, DialogueError
@@ -896,6 +894,7 @@ class Service:
         self.session = None
         self.turn_lock = asyncio.Lock()
         self.dialogue_tests = asyncio.Semaphore(2)
+        self.asr_lock = asyncio.Lock()
         self.phase = "loading"
         self.error = None
         # Portrait currently loaded in the worker. `source` is the upload as received, kept so
@@ -962,10 +961,23 @@ class Service:
         if not path.is_file():
             LOG.warning("%s not found; using the energy threshold for speech detection", path)
             return None
+        import onnxruntime
+
         options = onnxruntime.SessionOptions()
         options.inter_op_num_threads = options.intra_op_num_threads = 1
         options.log_severity_level = 3
         return onnxruntime.InferenceSession(str(path), sess_options=options, providers=["CPUExecutionProvider"])
+
+    async def ensure_microphone_models(self):
+        """Initialize speech-recognition models only for microphone-driven sessions."""
+        async with self.asr_lock:
+            if self.vad is None:
+                self.vad = await asyncio.to_thread(self.load_vad)
+            if self.asr is None:
+                import vidu_live_asr as asr_engine
+
+                self.asr = await asyncio.to_thread(asr_engine.SenseVoiceAsr, self.config.asr)
+                LOG.info("SenseVoice ASR ready from %s", self.config.asr)
 
     def fit_portrait(self, data=None):
         """Fit the current source portrait to the chosen size, writing the worker's input image.
@@ -986,7 +998,6 @@ class Service:
             self.avatar_size = await asyncio.to_thread(self.fit_portrait)
             scale = portraits.SIZES[self.size_key]["scale"]
             await self.worker.start(self.portrait, *self.avatar_size, scale)
-            self.vad = await asyncio.to_thread(self.load_vad)
             self.phase = "generating_idle"
             clips = []
             for seed in IDLE_SEEDS:
@@ -998,9 +1009,6 @@ class Service:
                 self.tts = await asyncio.to_thread(tts.MossTts, self.config.moss)
                 await asyncio.to_thread(self.load_custom_voices)
                 self.voice = self.voice if self.voice in self.tts.offered else self.tts.default_voice
-            if self.asr is None:
-                self.asr = await asyncio.to_thread(asr_engine.SenseVoiceAsr, self.config.asr)
-                LOG.info("SenseVoice ASR ready from %s", self.config.asr)
             for language in self.config.language:
                 if self.pregen_stopping:
                     return
@@ -1022,8 +1030,6 @@ class Service:
     async def rewarm_voice(self):
         """Regenerate only the voice-dependent intros (and background replies) without restarting the worker."""
         try:
-            if self.asr is None:
-                self.asr = await asyncio.to_thread(asr_engine.SenseVoiceAsr, self.config.asr)
             for language in self.config.language:
                 if self.pregen_stopping:
                     return
@@ -1462,6 +1468,7 @@ class Service:
             raise web.HTTPBadRequest(text="Expected a supported microphone sample rate")
         sample_rate = int(sample_rate)
         socket = web.WebSocketResponse(heartbeat=15, max_msg_size=16384)
+        await self.ensure_microphone_models()
         session = self.connect(request.query.get("language"), socket=socket)
 
         async def microphone():
@@ -1531,6 +1538,7 @@ class Service:
             dialogue = self.parse_dialogue(payload.get("llm"))
         except DialogueError as error:
             raise web.HTTPBadRequest(text=str(error)) from error
+        await self.ensure_microphone_models()
         session = self.connect(language, dialogue=dialogue)
         peer = session.peer
 
