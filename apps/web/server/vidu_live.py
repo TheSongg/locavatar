@@ -1347,7 +1347,15 @@ class Service:
         except DialogueError as error:
             raise web.HTTPBadRequest(text=str(error)) from error
         session = self.connect(language, dialogue=dialogue, transport="websocket")
-        return web.json_response({"session_id": session.id, "language": language, "status": "created"})
+
+        async def expire_unconnected():
+            await asyncio.sleep(30)
+            if self.session is session and session.socket is None:
+                await session.close()
+
+        session.spawn(expire_unconnected())
+        return web.json_response({"session_id": session.id, "language": language, "status": "created",
+                                  "stream_url": f"/api/avatar-live/session/{session.id}/stream"})
 
     def get_text_session(self, request):
         session = self.session
