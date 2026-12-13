@@ -816,7 +816,7 @@ function AvatarLive() {
     if (event.stage === 'idle' && player.current) {
       setTiming(null);
     }
-    if (t.stages[event.stage] && (event.stage !== 'speaking' || !connection.current?.proxy)) setStage(event.stage);
+    if (t.stages[event.stage]) setStage(event.stage);
   }
 
   async function connect() {
