@@ -1427,11 +1427,24 @@ class Service:
             finally:
                 muxer.container.close()
 
+        async def watch_socket():
+            async for _message in socket:
+                # The text API is server-driven; client WebSocket frames are ignored.
+                pass
+
+        tasks = (asyncio.create_task(media()), asyncio.create_task(watch_socket()))
         try:
-            await media()
+            finished, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in finished:
+                task.result()
         except (ConnectionError, asyncio.TimeoutError):
             pass
         finally:
+            await socket.close(drain=False)
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
             session.socket = None
             await session.close()
         return socket
