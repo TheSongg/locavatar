@@ -21,9 +21,7 @@ export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:T
 exec "$venv/bin/python" apps/web/server/vidu_live.py \
   --engine "${ENGINE:-$root/build/bin/vidu_generate}" \
   --models "$models" \
-  --asr "${ASR:-$models/asr/sensevoice-small-int8}" \
   --moss "${MOSS:-$models/tts/moss-tts-nano-onnx}" \
-  --vad "${VAD:-$models/vad/silero_vad.onnx}" \
   --image "${IMAGE:-assets/demo/avatar_example_image.png}" \
   --work "${WORK:-$root/runs/web}" \
   "$@"
