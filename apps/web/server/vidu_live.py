@@ -547,9 +547,10 @@ class Session:
         self.history = deque(maxlen=6)
         self.dialogue = dialogue
         self.acknowledgements = 0
-        vad = service.vad
-        self.vad = SileroVad(vad) if vad is not None else None
-        self.endpoint_silence = ENDPOINT_SILENCE["silero" if vad is not None else "energy"]
+        # Text/WebSocket sessions do not initialize or depend on VAD.
+        # Keep the energy-based value only for legacy microphone code paths, which are disabled.
+        self.vad = None
+        self.endpoint_silence = ENDPOINT_SILENCE["energy"]
 
     def send(self, stage, **data):
         if self.closed:
