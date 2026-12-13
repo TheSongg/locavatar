@@ -531,10 +531,12 @@ class Turn:
 
 
 class Session:
-    def __init__(self, service, language, *, socket=None, dialogue=None):
+    def __init__(self, service, language, *, socket=None, dialogue=None, transport="webrtc"):
         self.service = service
         self.language = language
-        self.peer = RTCPeerConnection(RTCConfiguration(iceServers=[])) if socket is None else None
+        self.transport = transport
+        self.id = uuid.uuid4().hex
+        self.peer = RTCPeerConnection(RTCConfiguration(iceServers=[])) if transport == "webrtc" else None
         self.socket = socket
         self.events = deque(maxlen=64)
         self.playback = Playback(service.idle)
@@ -555,7 +557,7 @@ class Session:
         if self.closed:
             return
         event = json.dumps({"stage": stage, **data}, ensure_ascii=False)
-        if self.socket is not None:
+        if self.socket is not None or self.transport == "websocket":
             self.events.append(event)
         elif self.channel and self.channel.readyState == "open":
             self.channel.send(event)
@@ -1320,15 +1322,117 @@ class Service:
         except ValueError:
             return web.json_response({"error": "无效的 LLM 配置。"}, status=400)
 
-    def connect(self, language, *, socket=None, dialogue=None):
+    def connect(self, language, *, socket=None, dialogue=None, transport="webrtc"):
         if self.phase != "ready":
             raise web.HTTPServiceUnavailable(text="Avatar is warming up")
         if language not in self.intro:
             raise web.HTTPBadRequest(text="Expected an enabled avatar language")
         if self.session is not None:
             raise web.HTTPConflict(text="The local GPU already has an active avatar session")
-        self.session = Session(self, language, socket=socket, dialogue=dialogue or self.default_dialogue)
+        self.session = Session(self, language, socket=socket, dialogue=dialogue or self.default_dialogue,
+                               transport=transport)
         return self.session
+
+    async def create_text_session(self, request):
+        self.check_origin(request)
+        if self.phase != "ready":
+            raise web.HTTPServiceUnavailable(text="Avatar is warming up")
+        try:
+            payload = await request.json()
+        except (ValueError, json.JSONDecodeError) as error:
+            raise web.HTTPBadRequest(text="Expected a JSON request body") from error
+        language = str(payload.get("language", "zh")).strip()
+        try:
+            dialogue = self.parse_dialogue(payload.get("llm")) if payload.get("llm") else None
+        except DialogueError as error:
+            raise web.HTTPBadRequest(text=str(error)) from error
+        session = self.connect(language, dialogue=dialogue, transport="websocket")
+        return web.json_response({"session_id": session.id, "language": language, "status": "created"})
+
+    def get_text_session(self, request):
+        session = self.session
+        if session is None or session.closed or session.transport != "websocket":
+            raise web.HTTPNotFound(text="No active text-driven session")
+        if request.match_info["session_id"] != session.id:
+            raise web.HTTPNotFound(text="Session not found")
+        return session
+
+    async def text_message(self, request):
+        self.check_origin(request)
+        session = self.get_text_session(request)
+        try:
+            payload = await request.json()
+        except (ValueError, json.JSONDecodeError) as error:
+            raise web.HTTPBadRequest(text="Expected a JSON request body") from error
+        message = payload.get("text")
+        if not isinstance(message, str) or not message.strip():
+            raise web.HTTPBadRequest(text="text must be a non-empty string")
+        message = message.strip()[:2000]
+        current = session.current_turn
+        if current is not None and (not current.done or session.playback.busy()):
+            raise web.HTTPConflict(text="The previous turn is still generating or playing")
+        if session.socket is None:
+            raise web.HTTPConflict(text="Connect the output WebSocket before sending text")
+        session.turn_count += 1
+        turn = Turn(session.turn_count)
+        turn.transcript = message
+        turn.endpoint = turn.speech_end = time.monotonic()
+        turn.accepted = True
+        session.current_turn = turn
+        session.send("endpoint", transcript=message, turn=turn.number, speech_ms=0,
+                     endpoint_detection_ms=0, reusing_speculation=False)
+        if session.dialogue is None:
+            turn.plan = reply_plan(message, session.language) or ("clarify", FALLBACKS[session.language])
+            session.send("reply_text", turn=turn.number, reply=turn.plan[1], dialogue_ms=0)
+            session.spawn(session.render(turn))
+        else:
+            turn.reply_task = asyncio.create_task(session.compose(message))
+            session.spawn(session.answer(turn, False))
+        return web.json_response({"session_id": session.id, "turn": turn.number, "status": "accepted"}, status=202)
+
+    async def stream_text_session(self, request):
+        self.check_origin(request)
+        session = self.get_text_session(request)
+        if session.socket is not None:
+            raise web.HTTPConflict(text="The session output stream is already connected")
+        socket = web.WebSocketResponse(heartbeat=15, max_msg_size=16384)
+        await socket.prepare(request)
+        session.socket = socket
+
+        async def media():
+            muxer = LiveMp4()
+            try:
+                await asyncio.wait_for(socket.send_bytes(muxer.drain()), 3)
+                session.introduce()
+                index = 0
+                while not socket.closed and not session.closed:
+                    await session.playback.pace(index / FPS)
+                    if socket.closed or session.closed:
+                        break
+                    rgb, pcm = session.playback.frame(index)
+                    data = await asyncio.to_thread(muxer.encode, index, rgb, pcm)
+                    while session.events:
+                        await asyncio.wait_for(socket.send_str(session.events.popleft()), 3)
+                    if data:
+                        await asyncio.wait_for(socket.send_bytes(data), 3)
+                    index += 1
+            finally:
+                muxer.container.close()
+
+        try:
+            await media()
+        except (ConnectionError, asyncio.TimeoutError):
+            pass
+        finally:
+            session.socket = None
+            await session.close()
+        return socket
+
+    async def close_text_session(self, request):
+        self.check_origin(request)
+        session = self.get_text_session(request)
+        await session.close()
+        return web.json_response({"session_id": session.id, "status": "closed"})
 
     async def stream(self, request):
         self.check_origin(request)
@@ -1522,6 +1626,10 @@ def main():
     app.cleanup_ctx.append(lifetime)
     app.on_shutdown.append(shutdown)
     app.router.add_get("/api/avatar-live/status", service.status)
+    app.router.add_post("/api/avatar-live/session", service.create_text_session)
+    app.router.add_post("/api/avatar-live/session/{session_id}/message", service.text_message)
+    app.router.add_get("/api/avatar-live/session/{session_id}/stream", service.stream_text_session)
+    app.router.add_post("/api/avatar-live/session/{session_id}/close", service.close_text_session)
     app.router.add_post("/api/avatar-live/llm/test", service.test_dialogue)
     app.router.add_get("/api/avatar-live/poster", poster)
     app.router.add_post("/api/avatar-live/portrait", service.set_portrait)
