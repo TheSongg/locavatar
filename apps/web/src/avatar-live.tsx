@@ -323,6 +323,7 @@ function AvatarLive() {
   const picker = useRef<HTMLInputElement>(null);
   const adopted = useRef(false);
   const streamUrl = useRef<string | null>(null);
+  const textSessionId = useRef<string | null>(null);
   const messageInput = useRef<HTMLInputElement>(null);
 
   const [uiLang, setUiLang] = useState<Language>(loadUiLang);
@@ -494,7 +495,7 @@ function AvatarLive() {
     const current = connection.current;
     connection.current = null;
     if (current) dispose(current);
-    (window as Window & { __locavatarSessionId?: string }).__locavatarSessionId = undefined;
+    textSessionId.current = null;
     if (player.current) {
       player.current.pause();
       player.current.removeAttribute('src');
@@ -829,8 +830,8 @@ function AvatarLive() {
       if (!created.ok) throw new Error(await created.text());
       const session: { session_id: string; stream_url: string } = await created.json();
       sessionId = session.session_id;
-      (window as Window & { __locavatarSessionId?: string }).__locavatarSessionId = sessionId;
-      const mime = 'video/mp4; codecs="avc1.42C01E, mp4a.40.2"';
+      textSessionId.current = sessionId;
+      const mime = 'video/mp4; codecs="avc1.42C01F, mp4a.40.2"';
       if (!window.MediaSource || !MediaSource.isTypeSupported(mime)) throw new Error('当前浏览器不支持数字人音视频流，请使用最新版 Chrome 或 Edge。');
       const source = new MediaSource(); playbackUrl = URL.createObjectURL(source); streamUrl.current = playbackUrl;
       if (player.current) { player.current.srcObject = null; player.current.src = playbackUrl; player.current.autoplay = true; }
@@ -839,8 +840,11 @@ function AvatarLive() {
       let buffer: SourceBuffer | null = null; const pending: ArrayBuffer[] = []; let intentionalClose = false; let failed = false;
       const current: Connection = { close: () => {
         intentionalClose = true;
-        if (socket && socket.readyState < WebSocket.CLOSING) socket.close(1000, 'client stop');
-        if (sessionId) void fetch(endpoint + '/session/' + sessionId + '/close', { method: 'POST', keepalive: true }).catch(() => {});
+        if (sessionId) {
+          void fetch(endpoint + '/session/' + sessionId + '/close', { method: 'POST', keepalive: true })
+            .then(response => { if (!response.ok && socket && socket.readyState < WebSocket.CLOSING) socket.close(1000, 'client stop'); })
+            .catch(() => { if (socket && socket.readyState < WebSocket.CLOSING) socket.close(1000, 'client stop'); });
+        } else if (socket && socket.readyState < WebSocket.CLOSING) socket.close(1000, 'client stop');
         if (playbackUrl) { URL.revokeObjectURL(playbackUrl); if (streamUrl.current === playbackUrl) streamUrl.current = null; }
       }};
       connection.current = current;
@@ -868,6 +872,7 @@ function AvatarLive() {
     } catch (failure) {
       if (socket && socket.readyState < WebSocket.CLOSING) socket.close();
       if (sessionId) void fetch(endpoint + '/session/' + sessionId + '/close', { method: 'POST', keepalive: true }).catch(() => {});
+      textSessionId.current = null;
       if (playbackUrl) URL.revokeObjectURL(playbackUrl); if (streamUrl.current === playbackUrl) streamUrl.current = null;
       stop(); setError(failure instanceof Error ? failure.message : t.connectFailed);
     }
@@ -875,7 +880,7 @@ function AvatarLive() {
 
   async function sendTextMessage() {
     const text = messageDraft.trim();
-    const sessionId = (window as Window & { __locavatarSessionId?: string }).__locavatarSessionId;
+    const sessionId = textSessionId.current;
     if (!text || !connected || !connection.current || !sessionId || sendingMessage) return;
     setSendingMessage(true); setError('');
     try {
