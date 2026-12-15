@@ -693,11 +693,13 @@ class Session:
                 generated_fps = result["frames"] / max(result["seconds"], 0.001)
                 LOG.info(
                     "Reply %s/%s generated frames=%s duration=%.3fs fps=%.2f "
-                    "windows=%s window_frames=%s buffered_start=%s held_frames=%s "
-                    "underrun_frames=%s window_gap_ms[p50=%.1f p95=%.1f max=%.1f]",
+                    "windows=%s window_frames=%s buffered_start=%s underrun_frames=%s "
+                    "first_window_ms=%.1f window_gap_ms[p50=%.1f p95=%.1f max=%.1f]",
                     self.language, turn.plan[0], result["frames"], result["seconds"], generated_fps,
                     turn.windows, result.get("window_counts", []), turn.frames_at_start,
-                    turn.underrun_frames, turn.underrun_frames,
+                    turn.underrun_frames,
+                    max(0.0, (turn.time_generated - turn.render_started) * 1000)
+                    if turn.time_generated and turn.render_started else 0.0,
                     gap_stats["p50"], gap_stats["p95"], gap_stats["max"],
                 )
         except Exception as error:
@@ -1427,6 +1429,7 @@ class Service:
             def new_metrics(turn_number):
                 return {
                     "turn": turn_number,
+                    "logged": False,
                     "frames": 0,
                     "late_ticks": 0,
                     "max_lag_frames": 0,
@@ -1439,7 +1442,7 @@ class Service:
                 }
 
             def log_metrics(reason):
-                if metrics is None or not metrics["frames"]:
+                if metrics is None or not metrics["frames"] or metrics["logged"]:
                     return
                 intervals = timing_stats(metrics["frame_interval_ms"])
                 encode = timing_stats(metrics["encode_ms"])
@@ -1462,6 +1465,7 @@ class Service:
                     work["avg"], work["p95"], work["max"],
                     metrics["late_ticks"], metrics["max_lag_frames"],
                 )
+                metrics["logged"] = True
 
             try:
                 await asyncio.wait_for(socket.send_bytes(muxer.drain()), 3)
@@ -1521,6 +1525,8 @@ class Service:
                     metrics["frame_work_ms"].append(
                         (time.monotonic() - frame_started) * 1000
                     )
+                    if turn is not None and turn.done and not session.playback.busy():
+                        log_metrics("turn_playback_complete")
                     index += 1
             finally:
                 log_metrics("stream_end")
