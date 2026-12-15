@@ -23,6 +23,7 @@ LATENT_STRIDE = 16
 # Short sides offered to the page. A size with scale 2 is upscaled by NanoVSR after
 # generation; the others stream the generated frame directly.
 SIZES = {
+    "288": {"short": 288, "scale": 1},
     "288x2": {"short": 288, "scale": 2},
     "384x2": {"short": 384, "scale": 2},
     "480x2": {"short": 480, "scale": 2},
