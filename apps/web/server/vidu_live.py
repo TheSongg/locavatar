@@ -149,6 +149,24 @@ def comparable(text):
     return re.sub(r"[^\w一-鿿]", "", text.lower())
 
 
+def timing_stats(samples):
+    """Return bounded-sample timing statistics in milliseconds."""
+    values = sorted(float(value) for value in samples)
+    if not values:
+        return {"count": 0, "avg": 0.0, "p50": 0.0, "p95": 0.0, "max": 0.0}
+
+    def percentile(fraction):
+        return values[min(len(values) - 1, math.ceil(len(values) * fraction) - 1)]
+
+    return {
+        "count": len(values),
+        "avg": sum(values) / len(values),
+        "p50": percentile(0.50),
+        "p95": percentile(0.95),
+        "max": values[-1],
+    }
+
+
 def blend(outgoing, incoming, weight):
     """Mix two RGB frames; weight is the share of the incoming frame."""
     start = np.frombuffer(outgoing, np.uint8).astype(np.float32)
@@ -317,15 +335,17 @@ class NativeWorker:
         await self.process.stdin.drain()
         if started:
             started(round(duration * FPS))
-        previous, gaps = None, []
+        previous, gaps, window_counts = None, [], []
         while True:
             message = await self.message()
             if message["event"] == "error":
                 raise RuntimeError(message["message"])
             if message["event"] in ("done", "cancelled"):
-                if gaps and message["event"] == "done":
-                    self.gap_history.append(gaps)
+                if message["event"] == "done":
+                    if gaps:
+                        self.gap_history.append(gaps)
                     message["window_gaps"] = [round(gap, 3) for gap in gaps]
+                    message["window_counts"] = window_counts
                 return message
             now = time.monotonic()
             if previous is not None:
@@ -335,6 +355,7 @@ class NativeWorker:
             frame_bytes = GEOMETRY.width * GEOMETRY.height * 3
             if message["event"] != "frames" or not 0 < count <= 13 or message["rgb_bytes"] != count * frame_bytes or message["pcm_bytes"] != count * len(SILENT):
                 raise RuntimeError("Invalid Vidu media window")
+            window_counts.append(count)
             rgb = memoryview(await self.process.stdout.readexactly(message["rgb_bytes"]))
             pcm = memoryview(await self.process.stdout.readexactly(message["pcm_bytes"]))
             receive([(rgb[index * frame_bytes:(index + 1) * frame_bytes], pcm[index * len(SILENT):(index + 1) * len(SILENT)])
@@ -667,9 +688,20 @@ class Session:
             if not turn.stale:
                 self.send("rendered", turn=turn.number, vidu_ms=round(result["seconds"] * 1000), frames=result["frames"],
                           underrun_frames=turn.underrun_frames)
-                LOG.info("Reply %s/%s generated %s frames in %.3fs; %s buffered at start, %s held frames; window gaps %s",
-                         self.language, turn.plan[0], result["frames"], result["seconds"], turn.frames_at_start,
-                         turn.underrun_frames, result.get("window_gaps"))
+                gaps_ms = [gap * 1000 for gap in result.get("window_gaps", [])]
+                gap_stats = timing_stats(gaps_ms)
+                generated_fps = result["frames"] / max(result["seconds"], 0.001)
+                LOG.info(
+                    "Reply %s/%s generated frames=%s duration=%.3fs fps=%.2f "
+                    "windows=%s window_frames=%s buffered_start=%s underrun_frames=%s "
+                    "first_window_ms=%.1f window_gap_ms[p50=%.1f p95=%.1f max=%.1f]",
+                    self.language, turn.plan[0], result["frames"], result["seconds"], generated_fps,
+                    turn.windows, result.get("window_counts", []), turn.frames_at_start,
+                    turn.underrun_frames,
+                    max(0.0, (turn.time_generated - turn.render_started) * 1000)
+                    if turn.time_generated and turn.render_started else 0.0,
+                    gap_stats["p50"], gap_stats["p95"], gap_stats["max"],
+                )
         except Exception as error:
             if self.current_turn is turn:
                 self.playback.held_frame = None
@@ -1390,6 +1422,51 @@ class Service:
 
         async def media():
             muxer = LiveMp4()
+            metrics_turn = None
+            metrics = None
+            previous_frame_started = None
+
+            def new_metrics(turn_number):
+                return {
+                    "turn": turn_number,
+                    "logged": False,
+                    "frames": 0,
+                    "late_ticks": 0,
+                    "max_lag_frames": 0,
+                    "sent_bytes": 0,
+                    "frame_interval_ms": deque(maxlen=FPS * 15),
+                    "encode_ms": deque(maxlen=FPS * 15),
+                    "send_bytes_ms": deque(maxlen=FPS * 15),
+                    "send_text_ms": deque(maxlen=FPS * 15),
+                    "frame_work_ms": deque(maxlen=FPS * 15),
+                }
+
+            def log_metrics(reason):
+                if metrics is None or not metrics["frames"] or metrics["logged"]:
+                    return
+                intervals = timing_stats(metrics["frame_interval_ms"])
+                encode = timing_stats(metrics["encode_ms"])
+                binary_send = timing_stats(metrics["send_bytes_ms"])
+                text_send = timing_stats(metrics["send_text_ms"])
+                work = timing_stats(metrics["frame_work_ms"])
+                LOG.info(
+                    "WS media stats turn=%s reason=%s frames=%s sent_bytes=%s "
+                    "frame_interval_ms[avg=%.1f p50=%.1f p95=%.1f max=%.1f] "
+                    "encode_ms[avg=%.1f p50=%.1f p95=%.1f max=%.1f] "
+                    "send_bytes_ms[avg=%.1f p50=%.1f p95=%.1f max=%.1f] "
+                    "send_text_ms[avg=%.1f p95=%.1f max=%.1f] "
+                    "frame_work_ms[avg=%.1f p95=%.1f max=%.1f] "
+                    "late_ticks=%s max_lag_frames=%s",
+                    metrics["turn"], reason, metrics["frames"], metrics["sent_bytes"],
+                    intervals["avg"], intervals["p50"], intervals["p95"], intervals["max"],
+                    encode["avg"], encode["p50"], encode["p95"], encode["max"],
+                    binary_send["avg"], binary_send["p50"], binary_send["p95"], binary_send["max"],
+                    text_send["avg"], text_send["p95"], text_send["max"],
+                    work["avg"], work["p95"], work["max"],
+                    metrics["late_ticks"], metrics["max_lag_frames"],
+                )
+                metrics["logged"] = True
+
             try:
                 await asyncio.wait_for(socket.send_bytes(muxer.drain()), 3)
                 session.introduce()
@@ -1398,14 +1475,61 @@ class Service:
                     await session.playback.pace(index / FPS)
                     if socket.closed or session.closed:
                         break
+
+                    turn = session.current_turn
+                    turn_number = turn.number if turn is not None else 0
+                    if turn_number != metrics_turn:
+                        log_metrics("turn_change")
+                        metrics_turn = turn_number
+                        metrics = new_metrics(turn_number)
+                        previous_frame_started = None
+
+                    frame_started = time.monotonic()
+                    if previous_frame_started is not None:
+                        metrics["frame_interval_ms"].append(
+                            (frame_started - previous_frame_started) * 1000
+                        )
+                    previous_frame_started = frame_started
+
+                    lag_frames = max(0, session.playback.current() - index)
+                    if lag_frames:
+                        metrics["late_ticks"] += 1
+                        metrics["max_lag_frames"] = max(
+                            metrics["max_lag_frames"], lag_frames
+                        )
+
                     rgb, pcm = session.playback.frame(index)
+                    encode_started = time.monotonic()
                     data = await asyncio.to_thread(muxer.encode, index, rgb, pcm)
+                    metrics["encode_ms"].append(
+                        (time.monotonic() - encode_started) * 1000
+                    )
+
                     while session.events:
-                        await asyncio.wait_for(socket.send_str(session.events.popleft()), 3)
+                        send_started = time.monotonic()
+                        await asyncio.wait_for(
+                            socket.send_str(session.events.popleft()), 3
+                        )
+                        metrics["send_text_ms"].append(
+                            (time.monotonic() - send_started) * 1000
+                        )
                     if data:
+                        send_started = time.monotonic()
                         await asyncio.wait_for(socket.send_bytes(data), 3)
+                        metrics["send_bytes_ms"].append(
+                            (time.monotonic() - send_started) * 1000
+                        )
+                        metrics["sent_bytes"] += len(data)
+
+                    metrics["frames"] += 1
+                    metrics["frame_work_ms"].append(
+                        (time.monotonic() - frame_started) * 1000
+                    )
+                    if turn is not None and turn.done and not session.playback.busy():
+                        log_metrics("turn_playback_complete")
                     index += 1
             finally:
+                log_metrics("stream_end")
                 muxer.container.close()
 
         async def watch_socket():
